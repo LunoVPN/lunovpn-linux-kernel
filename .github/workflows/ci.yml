@@ -78,20 +78,34 @@ jobs:
   checkpatch:
     name: checkpatch (informational)
     runs-on: ubuntu-24.04
-    # Most of the tree predates this check; report findings without failing.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
+
+      # Authenticated sparse checkout of scripts/ only: anonymous downloads from
+      # raw.githubusercontent.com get rate limited (HTTP 429) on shared runners.
       - name: Fetch checkpatch.pl
-        run: |
-          base=https://raw.githubusercontent.com/torvalds/linux/master/scripts
-          mkdir -p /tmp/checkpatch
-          for f in checkpatch.pl spelling.txt const_structs.checkpatch; do
-            curl -fsSL "$base/$f" -o "/tmp/checkpatch/$f"
-          done
-          chmod +x /tmp/checkpatch/checkpatch.pl
+        uses: actions/checkout@v4
+        with:
+          repository: torvalds/linux
+          path: linux
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      # Most of the tree predates this check, so findings are reported in the
+      # job summary instead of failing the build.
       - name: Run checkpatch
         run: |
-          /tmp/checkpatch/checkpatch.pl --no-tree --terse --show-types \
+          set +e
+          perl linux/scripts/checkpatch.pl --no-tree --terse --show-types \
             --ignore SPDX_LICENSE_TAG,FILE_PATH_CHANGES,LINUX_VERSION_CODE \
-            -f src/*.c src/*.h
+            -f src/*.c src/*.h > checkpatch.txt 2>&1
+          status=$?
+          set -e
+          cat checkpatch.txt
+          {
+            echo "## checkpatch"
+            echo
+            echo "Errors: $(grep -c ': ERROR:' checkpatch.txt || true), warnings: $(grep -c ': WARNING:' checkpatch.txt || true), checks: $(grep -c ': CHECK:' checkpatch.txt || true) (exit status $status)"
+          } >> "$GITHUB_STEP_SUMMARY"
