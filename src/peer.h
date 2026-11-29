@@ -90,7 +90,7 @@ void wg_peer_uninit(void);
 
 static inline void wg_peer_reset_last_sent_handshake(struct wg_peer *peer)
 {
-	u16 timeout = !u16_range_is_zero(peer->device->rekey_timeout) ? u16_range_lo(peer->device->rekey_timeout) : REKEY_TIMEOUT;
+	u16 timeout = u16_range_lo_or(&peer->device->rekey_timeout, REKEY_TIMEOUT);
 	atomic64_set(&peer->last_sent_handshake, ktime_get_coarse_boottime_ns() -
 				       (u64)(timeout + 1) * NSEC_PER_SEC);
 }
@@ -102,7 +102,7 @@ static inline unsigned int wg_peer_skb_random_trailer(struct wg_peer *peer,
 		? READ_ONCE(peer->udp_window)
 		: DEFAULT_UDP_WINDOW;
 
-	return wg->random_trailers && udp_window > size
+	return READ_ONCE(wg->random_trailers) && udp_window > size
 		? get_random_u32_below(udp_window - size)
 		: 0;
 }
@@ -118,7 +118,7 @@ static inline unsigned int wg_peer_skb_randomize_padding_addition(struct wg_peer
 	if (udp_window < size)
 		return 0;
 
-	add = u16_range_pick_one(wg->content_padding_addition);
+	add = u16_range_pick_one(READ_ONCE(wg->content_padding_addition));
 	space = udp_window - size;
 	return min(add, space);
 }

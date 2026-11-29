@@ -27,6 +27,10 @@
 #include <linux/in6.h>
 #include <linux/inetdevice.h>
 #include <linux/byteorder/generic.h>
+#include <linux/ip.h>
+#include <linux/udp.h>
+#include <linux/stddef.h>
+#include <linux/slab.h>
 
 int bogus_endpoints = 0;
 char *bogus_endpoints_prefix = "127.0.0.0/8";
@@ -432,9 +436,9 @@ static int wg_get_device_dump(struct sk_buff *skb, struct netlink_callback *cb)
 	struct wg_device *wg = ctx->wg;
 	struct nlattr *peers_nest;
 	int ret = -EMSGSIZE;
-	bool done = true;
+	bool done = true, hpk_failed;
 	void *hdr;
-	char buf[32];
+	u8 buf[HEADER_PROTECTION_KEY_SIZE];
 
 	rtnl_lock();
 	mutex_lock(&wg->device_update_lock);
@@ -486,11 +490,12 @@ static int wg_get_device_dump(struct sk_buff *skb, struct netlink_callback *cb)
 				nla_put_string(skb, WGDEVICE_A_I5, wg->ispecs[4].desc)))
 			goto out;
 
-		if (awg_header_protection_get_key(&wg->header_protection, buf)) {
-			if (nla_put(skb, WGDEVICE_A_HEADER_PROTECTION_KEY, HEADER_PROTECTION_KEY_SIZE, buf)) {
-				goto out;
-			}
-		}
+		hpk_failed = awg_header_protection_get_key(&wg->header_protection, buf) &&
+			nla_put(skb, WGDEVICE_A_HEADER_PROTECTION_KEY,
+				HEADER_PROTECTION_KEY_SIZE, buf);
+		memzero_explicit(buf, sizeof(buf));
+		if (hpk_failed)
+			goto out;
 
 		down_read(&wg->static_identity.lock);
 		if (wg->static_identity.has_identity) {
@@ -744,7 +749,7 @@ static int set_peer(struct wg_device *wg, struct nlattr **attrs)
 			!u16_range_is_zero(persistent_keepalive_interval) &&
 			netif_running(wg->dev);
 
-		peer->persistent_keepalive_interval = persistent_keepalive_interval;
+		WRITE_ONCE(peer->persistent_keepalive_interval, persistent_keepalive_interval);
 		if (send_keepalive)
 			wg_packet_send_keepalive(peer);
 	}
@@ -760,43 +765,226 @@ out:
 	return ret;
 }
 
-static int validate_device_ranges(struct wg_device *wg, struct nlattr **attrs,
-				  u16_range_t *junk_packet_size)
+/* Largest UDP payload that still fits in one IPv4 datagram. */
+#define AWG_MAX_UDP_PAYLOAD (U16_MAX - sizeof(struct iphdr) - sizeof(struct udphdr))
+
+#define WG_DEV_FIELD(wg, type, offset) ((type *)((u8 *)(wg) + (offset)))
+
+/* S1..S4 / H1..H4, indexed by message kind. */
+static const struct {
+	int padding_attr, header_attr;
+	size_t padding_offset, header_offset;
+	size_t min_len;
+} awg_messages[] = {
+	{ WGDEVICE_A_S1, WGDEVICE_A_H1,
+	  offsetof(struct wg_device, init_padding), offsetof(struct wg_device, init_header),
+	  sizeof(struct message_handshake_initiation) },
+	{ WGDEVICE_A_S2, WGDEVICE_A_H2,
+	  offsetof(struct wg_device, resp_padding), offsetof(struct wg_device, resp_header),
+	  sizeof(struct message_handshake_response) },
+	{ WGDEVICE_A_S3, WGDEVICE_A_H3,
+	  offsetof(struct wg_device, cookie_padding), offsetof(struct wg_device, cookie_header),
+	  sizeof(struct message_handshake_cookie) },
+	{ WGDEVICE_A_S4, WGDEVICE_A_H4,
+	  offsetof(struct wg_device, transport_padding), offsetof(struct wg_device, transport_header),
+	  MESSAGE_MINIMUM_LENGTH },
+};
+
+/* u16 lo/hi range attributes that are copied verbatim once validated. */
+static const struct {
+	int attr;
+	size_t offset;
+} awg_ranges[] = {
+	{ WGDEVICE_A_CONTENT_PADDING_ADDITION, offsetof(struct wg_device, content_padding_addition) },
+	{ WGDEVICE_A_REKEY_AFTER_TIME, offsetof(struct wg_device, rekey_after_time) },
+	{ WGDEVICE_A_REKEY_TIMEOUT, offsetof(struct wg_device, rekey_timeout) },
+	{ WGDEVICE_A_REJECT_AFTER_TIME, offsetof(struct wg_device, reject_after_time) },
+	{ WGDEVICE_A_KEEPALIVE_TIMEOUT, offsetof(struct wg_device, keepalive_timeout) },
+	{ WGDEVICE_A_MAX_HANDSHAKE_ATTEMPTS, offsetof(struct wg_device, max_handshake_attempts) },
+};
+
+#define AWG_MESSAGE_KINDS ARRAY_SIZE(awg_messages)
+#define AWG_ISPECS 5
+
+/*
+ * The obfuscation settings a WG_CMD_SET_DEVICE request would produce. It is
+ * fully built and validated before anything in the device changes, so a
+ * rejected request leaves the interface exactly as it was.
+ */
+struct device_config {
+	u16 jc;
+	u16_range_t junk_packet_size;
+	u16 padding[AWG_MESSAGE_KINDS];
+	u32_range_t header[AWG_MESSAGE_KINDS];
+	struct jp_spec ispecs[AWG_ISPECS];
+	bool has_ispec[AWG_ISPECS];
+	bool has_protection;
+};
+
+static void device_config_free(struct device_config *cfg)
 {
-	static const int ranges[] = {
-		WGDEVICE_A_CONTENT_PADDING_ADDITION, WGDEVICE_A_REKEY_AFTER_TIME,
-		WGDEVICE_A_REKEY_TIMEOUT, WGDEVICE_A_REJECT_AFTER_TIME,
-		WGDEVICE_A_KEEPALIVE_TIMEOUT, WGDEVICE_A_MAX_HANDSHAKE_ATTEMPTS
-	};
-	static const int headers[] = {
-		WGDEVICE_A_H1, WGDEVICE_A_H2, WGDEVICE_A_H3, WGDEVICE_A_H4
-	};
-	u16_range_t previous = READ_ONCE(wg->junk_packet_size);
-	u16 jmin = attrs[WGDEVICE_A_JMIN] ? nla_get_u16(attrs[WGDEVICE_A_JMIN]) : u16_range_lo(previous);
-	u16 jmax = attrs[WGDEVICE_A_JMAX] ? nla_get_u16(attrs[WGDEVICE_A_JMAX]) : u16_range_hi(previous);
 	unsigned int i;
 
-	if (jmin > jmax)
+	if (!cfg)
+		return;
+	for (i = 0; i < AWG_ISPECS; ++i)
+		jp_spec_free(&cfg->ispecs[i]);
+	kfree(cfg);
+}
+
+/* Called with device_update_lock held; reads the current values directly. */
+static int device_config_prepare(struct wg_device *wg, struct nlattr **attrs,
+				 struct device_config *cfg)
+{
+	const char *name = wg->dev->name;
+	u16 jmin, jmax;
+	unsigned int i, j;
+	int ret;
+
+	BUILD_BUG_ON(ARRAY_SIZE(wg->ispecs) != AWG_ISPECS);
+	BUILD_BUG_ON(WGDEVICE_A_I5 - WGDEVICE_A_I1 + 1 != AWG_ISPECS);
+
+	cfg->jc = attrs[WGDEVICE_A_JC] ? nla_get_u16(attrs[WGDEVICE_A_JC]) : wg->jc;
+	jmin = attrs[WGDEVICE_A_JMIN] ? nla_get_u16(attrs[WGDEVICE_A_JMIN]) :
+					u16_range_lo(wg->junk_packet_size);
+	jmax = attrs[WGDEVICE_A_JMAX] ? nla_get_u16(attrs[WGDEVICE_A_JMAX]) :
+					u16_range_hi(wg->junk_packet_size);
+	if (jmin > jmax) {
+		net_dbg_ratelimited("%s: Jmin (%u) must not exceed Jmax (%u)\n",
+				    name, jmin, jmax);
 		return -EINVAL;
-	for (i = 0; i < ARRAY_SIZE(ranges); ++i)
-		if (attrs[ranges[i]] && !u16_range_is_valid(nla_get_u32(attrs[ranges[i]])))
+	}
+	u16_range_init(&cfg->junk_packet_size, jmin, jmax);
+
+	for (i = 0; i < ARRAY_SIZE(awg_ranges); ++i) {
+		if (attrs[awg_ranges[i].attr] &&
+		    !u16_range_is_valid(nla_get_u32(attrs[awg_ranges[i].attr]))) {
+			net_dbg_ratelimited("%s: range attribute %d is reversed\n",
+					    name, awg_ranges[i].attr);
 			return -EINVAL;
-	for (i = 0; i < ARRAY_SIZE(headers); ++i)
-		if (attrs[headers[i]] && !u32_range_is_valid(nla_get_u64(attrs[headers[i]])))
+		}
+	}
+
+	for (i = 0; i < AWG_MESSAGE_KINDS; ++i) {
+		const struct nlattr *pad = attrs[awg_messages[i].padding_attr];
+		const struct nlattr *hdr = attrs[awg_messages[i].header_attr];
+
+		cfg->padding[i] = pad ? nla_get_u16(pad) :
+			*WG_DEV_FIELD(wg, u16, awg_messages[i].padding_offset);
+		cfg->header[i] = hdr ? nla_get_u64(hdr) :
+			*WG_DEV_FIELD(wg, u32_range_t, awg_messages[i].header_offset);
+
+		if (hdr && !u32_range_is_valid(cfg->header[i])) {
+			net_dbg_ratelimited("%s: H%u range is reversed\n", name, i + 1);
 			return -EINVAL;
-	u16_range_init(junk_packet_size, jmin, jmax);
+		}
+		/* Padding plus the message must fit in a single datagram, or
+		 * every such packet would silently fail to send.
+		 */
+		if (cfg->padding[i] > AWG_MAX_UDP_PAYLOAD - awg_messages[i].min_len) {
+			net_dbg_ratelimited("%s: S%u must be at most %zu\n", name, i + 1,
+					    AWG_MAX_UDP_PAYLOAD - awg_messages[i].min_len);
+			return -EINVAL;
+		}
+	}
+
+	for (i = 0; i < AWG_MESSAGE_KINDS; ++i) {
+		if (!attrs[awg_messages[i].header_attr])
+			continue;
+		for (j = 0; j < AWG_MESSAGE_KINDS; ++j) {
+			if (j != i && u32_range_overlap(cfg->header[i], cfg->header[j])) {
+				net_dbg_ratelimited("%s: H%u must not overlap with H%u\n",
+						    name, i + 1, j + 1);
+				return -EINVAL;
+			}
+		}
+	}
+
+	/* The policy enforces this on current kernels; older ones (compat) may
+	 * only check a minimum length.
+	 */
+	if (attrs[WGDEVICE_A_HEADER_PROTECTION_KEY] &&
+	    nla_len(attrs[WGDEVICE_A_HEADER_PROTECTION_KEY]) != HEADER_PROTECTION_KEY_SIZE)
+		return -EINVAL;
+
+	/* An all-zero key turns header protection off. */
+	cfg->has_protection = attrs[WGDEVICE_A_HEADER_PROTECTION_KEY] ?
+		!awg_header_protection_key_is_zero(nla_data(attrs[WGDEVICE_A_HEADER_PROTECTION_KEY])) :
+		wg->header_protection.has_protection;
+	if (cfg->has_protection) {
+		for (i = 0; i < AWG_MESSAGE_KINDS; ++i) {
+			if (cfg->padding[i] < HEADER_PROTECTION_NONCE_SIZE) {
+				net_dbg_ratelimited("%s: S%u must be at least %d to use header protection\n",
+						    name, i + 1, HEADER_PROTECTION_NONCE_SIZE);
+				return -EINVAL;
+			}
+		}
+	}
+
+	for (i = 0; i < AWG_ISPECS; ++i) {
+		const struct nlattr *attr = attrs[WGDEVICE_A_I1 + i];
+
+		if (!attr)
+			continue;
+		ret = jp_spec_prepare(&cfg->ispecs[i], nla_data(attr));
+		if (ret) {
+			net_dbg_ratelimited("%s: I%u-packet invalid format\n", name, i + 1);
+			return ret;
+		}
+		cfg->has_ispec[i] = true;
+	}
+
 	return 0;
+}
+
+/* Publishes a prepared configuration; cannot fail. */
+static void device_config_commit(struct wg_device *wg, struct nlattr **attrs,
+				 struct device_config *cfg)
+{
+	unsigned int i;
+
+	WRITE_ONCE(wg->jc, cfg->jc);
+	WRITE_ONCE(wg->junk_packet_size, cfg->junk_packet_size);
+
+	for (i = 0; i < AWG_MESSAGE_KINDS; ++i) {
+		WRITE_ONCE(*WG_DEV_FIELD(wg, u16, awg_messages[i].padding_offset),
+			   cfg->padding[i]);
+		WRITE_ONCE(*WG_DEV_FIELD(wg, u32_range_t, awg_messages[i].header_offset),
+			   cfg->header[i]);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(awg_ranges); ++i) {
+		if (attrs[awg_ranges[i].attr])
+			WRITE_ONCE(*WG_DEV_FIELD(wg, u16_range_t, awg_ranges[i].offset),
+				   nla_get_u32(attrs[awg_ranges[i].attr]));
+	}
+
+	for (i = 0; i < AWG_ISPECS; ++i) {
+		if (cfg->has_ispec[i])
+			jp_spec_install(&wg->ispecs[i], &cfg->ispecs[i]);
+	}
+
+	if (attrs[WGDEVICE_A_HEADER_PROTECTION_KEY]) {
+		if (cfg->has_protection)
+			awg_header_protection_set_key(&wg->header_protection,
+				nla_data(attrs[WGDEVICE_A_HEADER_PROTECTION_KEY]));
+		else
+			awg_header_protection_clear(&wg->header_protection);
+	}
+
+	if (attrs[WGDEVICE_A_RANDOM_TRAILERS])
+		WRITE_ONCE(wg->random_trailers, !!nla_get_u8(attrs[WGDEVICE_A_RANDOM_TRAILERS]));
+
+	if (attrs[WGDEVICE_A_DISABLE_COOKIES])
+		WRITE_ONCE(wg->disable_cookies, !!nla_get_u8(attrs[WGDEVICE_A_DISABLE_COOKIES]));
 }
 
 static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 {
 	struct wg_device *wg = lookup_interface(info->attrs, skb);
-	u32_range_t init_header, resp_header, cookie_header, transport_header;
+	struct device_config *cfg = NULL;
 	u32 flags = 0;
 	int ret;
-	u16 val16;
-	u16_range_t junk_packet_size;
-	bool has_protection;
 
 	if (IS_ERR(wg)) {
 		ret = PTR_ERR(wg);
@@ -805,9 +993,6 @@ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 
 	rtnl_lock();
 	mutex_lock(&wg->device_update_lock);
-
-	has_protection = wg->header_protection.has_protection ||
-		info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY];
 
 	if (info->attrs[WGDEVICE_A_FLAGS])
 		flags = nla_get_u32(info->attrs[WGDEVICE_A_FLAGS]);
@@ -822,10 +1007,27 @@ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 			goto out;
 	}
 
-	ret = validate_device_ranges(wg, info->attrs, &junk_packet_size);
+	/* Phase 1: validate and build everything; the device is untouched. */
+	cfg = kzalloc(sizeof(*cfg), GFP_KERNEL);
+	if (!cfg) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	ret = device_config_prepare(wg, info->attrs, cfg);
 	if (ret)
 		goto out;
+
 	++wg->device_update_gen;
+
+	/* The listen port is the only remaining device setting that can fail,
+	 * so it goes first: if it does, nothing else has changed yet.
+	 */
+	if (info->attrs[WGDEVICE_A_LISTEN_PORT]) {
+		ret = set_port(wg,
+			nla_get_u16(info->attrs[WGDEVICE_A_LISTEN_PORT]));
+		if (ret)
+			goto out;
+	}
 
 	if (info->attrs[WGDEVICE_A_FWMARK]) {
 		struct wg_peer *peer;
@@ -835,217 +1037,8 @@ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 			wg_socket_clear_peer_endpoint_src(peer);
 	}
 
-	if (info->attrs[WGDEVICE_A_LISTEN_PORT]) {
-		ret = set_port(wg,
-			nla_get_u16(info->attrs[WGDEVICE_A_LISTEN_PORT]));
-		if (ret)
-			goto out;
-	}
-
-	if (info->attrs[WGDEVICE_A_JC])
-		wg->jc = nla_get_u16(info->attrs[WGDEVICE_A_JC]);
-
-	WRITE_ONCE(wg->junk_packet_size, junk_packet_size);
-
-	if (info->attrs[WGDEVICE_A_S1]) {
-		val16 = nla_get_u16(info->attrs[WGDEVICE_A_S1]);
-		if (has_protection && val16 < HEADER_PROTECTION_NONCE_SIZE) {
-			net_dbg_ratelimited(
-				"%s: S1 must be more then %d to use headerProtection\n",
-				wg->dev->name, HEADER_PROTECTION_NONCE_SIZE);
-			ret = -EINVAL;
-			goto out;
-		}
-		wg->init_padding = val16;
-	}
-
-	if (info->attrs[WGDEVICE_A_S2]) {
-		val16 = nla_get_u16(info->attrs[WGDEVICE_A_S2]);
-		if (has_protection && val16 < HEADER_PROTECTION_NONCE_SIZE) {
-			net_dbg_ratelimited(
-				"%s: S2 must be more then %d to use headerProtection\n",
-				wg->dev->name, HEADER_PROTECTION_NONCE_SIZE);
-			ret = -EINVAL;
-			goto out;
-		}
-		wg->resp_padding = val16;
-	}
-
-	if (info->attrs[WGDEVICE_A_S3]) {
-		val16 = nla_get_u16(info->attrs[WGDEVICE_A_S3]);
-		if (has_protection && val16 < HEADER_PROTECTION_NONCE_SIZE) {
-			net_dbg_ratelimited(
-				"%s: S3 must be more then %d to use headerProtection\n",
-				wg->dev->name, HEADER_PROTECTION_NONCE_SIZE);
-			ret = -EINVAL;
-			goto out;
-		}
-		wg->cookie_padding = val16;
-	}
-
-	if (info->attrs[WGDEVICE_A_S4]) {
-		val16 = nla_get_u16(info->attrs[WGDEVICE_A_S4]);
-		if (has_protection && val16 < HEADER_PROTECTION_NONCE_SIZE) {
-			net_dbg_ratelimited(
-				"%s: S4 must be more then %d to use headerProtection\n",
-				wg->dev->name, HEADER_PROTECTION_NONCE_SIZE);
-			ret = -EINVAL;
-			goto out;
-		}
-		wg->transport_padding = val16;
-	}
-
-	init_header = info->attrs[WGDEVICE_A_H1] ?
-		nla_get_u64(info->attrs[WGDEVICE_A_H1]) : wg->init_header;
-	resp_header = info->attrs[WGDEVICE_A_H2] ?
-		nla_get_u64(info->attrs[WGDEVICE_A_H2]) : wg->resp_header;
-	cookie_header = info->attrs[WGDEVICE_A_H3] ?
-		nla_get_u64(info->attrs[WGDEVICE_A_H3]) : wg->cookie_header;
-	transport_header = info->attrs[WGDEVICE_A_H4] ?
-		nla_get_u64(info->attrs[WGDEVICE_A_H4]) : wg->transport_header;
-
-	if (info->attrs[WGDEVICE_A_H1]) {
-		if (u32_range_overlap(init_header, resp_header) ||
-			u32_range_overlap(init_header, cookie_header) ||
-				u32_range_overlap(init_header, transport_header)) {
-			net_dbg_ratelimited("%s: H1 must not overlap with others\n",
-				wg->dev->name);
-			ret = -EINVAL;
-			goto out;
-		}
-		wg->init_header = init_header;
-	}
-
-	if (info->attrs[WGDEVICE_A_H2]) {
-		if (u32_range_overlap(resp_header, init_header) ||
-			u32_range_overlap(resp_header, cookie_header) ||
-				u32_range_overlap(resp_header, transport_header)) {
-			net_dbg_ratelimited("%s: H2 must not overlap with others\n",
-				wg->dev->name);
-			ret = -EINVAL;
-			goto out;
-		}
-		wg->resp_header = resp_header;
-	}
-
-	if (info->attrs[WGDEVICE_A_H3]) {
-		if (u32_range_overlap(cookie_header, init_header) ||
-			u32_range_overlap(cookie_header, resp_header) ||
-				u32_range_overlap(cookie_header, transport_header)) {
-			net_dbg_ratelimited("%s: H3 must not overlap with others\n",
-				wg->dev->name);
-			ret = -EINVAL;
-			goto out;
-		}
-		wg->cookie_header = cookie_header;
-	}
-
-	if (info->attrs[WGDEVICE_A_H4]) {
-		if (u32_range_overlap(transport_header, init_header) ||
-			u32_range_overlap(transport_header, resp_header) ||
-				u32_range_overlap(transport_header, cookie_header)) {
-			net_dbg_ratelimited("%s: H4 must not overlap with others\n",
-				wg->dev->name);
-			ret = -EINVAL;
-			goto out;
-		}
-		wg->transport_header = transport_header;
-	}
-
-	if (info->attrs[WGDEVICE_A_I1]) {
-		ret = jp_spec_setup(&wg->ispecs[0], nla_data(info->attrs[WGDEVICE_A_I1]));
-		if (ret) {
-			net_dbg_ratelimited("%s: I1-packet invalid format\n", wg->dev->name);
-			goto out;
-		}
-	}
-
-	if (info->attrs[WGDEVICE_A_I2]) {
-		ret = jp_spec_setup(&wg->ispecs[1], nla_data(info->attrs[WGDEVICE_A_I2]));
-		if (ret) {
-			net_dbg_ratelimited("%s: I2-packet invalid format\n", wg->dev->name);
-			goto out;
-		}
-	}
-
-	if (info->attrs[WGDEVICE_A_I3]) {
-		ret = jp_spec_setup(&wg->ispecs[2], nla_data(info->attrs[WGDEVICE_A_I3]));
-		if (ret) {
-			net_dbg_ratelimited("%s: I3-packet invalid format\n", wg->dev->name);
-			goto out;
-		}
-	}
-
-	if (info->attrs[WGDEVICE_A_I4]) {
-		ret = jp_spec_setup(&wg->ispecs[3], nla_data(info->attrs[WGDEVICE_A_I4]));
-		if (ret) {
-			net_dbg_ratelimited("%s: I4-packet invalid format\n", wg->dev->name);
-			goto out;
-		}
-	}
-
-	if (info->attrs[WGDEVICE_A_I5]) {
-		ret = jp_spec_setup(&wg->ispecs[4], nla_data(info->attrs[WGDEVICE_A_I5]));
-		if (ret) {
-			net_dbg_ratelimited("%s: I5-packet invalid format\n", wg->dev->name);
-			goto out;
-		}
-	}
-
-	if (info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY] &&
-		nla_len(info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY])
-			== HEADER_PROTECTION_KEY_SIZE) {
-		if (wg->init_padding < HEADER_PROTECTION_NONCE_SIZE) {
-			net_dbg_ratelimited("%s: S1 must be more then %d to use headerProtection\n",
-				wg->dev->name, HEADER_PROTECTION_NONCE_SIZE);
-			ret = -EINVAL;
-			goto out;
-		}
-		if (wg->resp_padding < HEADER_PROTECTION_NONCE_SIZE) {
-			net_dbg_ratelimited("%s: S2 must be more then %d to use headerProtection\n",
-				wg->dev->name, HEADER_PROTECTION_NONCE_SIZE);
-			ret = -EINVAL;
-			goto out;
-		}
-		if (wg->cookie_padding < HEADER_PROTECTION_NONCE_SIZE) {
-			net_dbg_ratelimited("%s: S3 must be more then %d to use headerProtection\n",
-				wg->dev->name, HEADER_PROTECTION_NONCE_SIZE);
-			ret = -EINVAL;
-			goto out;
-		}
-		if (wg->transport_padding < HEADER_PROTECTION_NONCE_SIZE) {
-			net_dbg_ratelimited("%s: S4 must be more then %d to use headerProtection\n",
-				wg->dev->name, HEADER_PROTECTION_NONCE_SIZE);
-			ret = -EINVAL;
-			goto out;
-		}
-		awg_header_protection_set_key(&wg->header_protection,
-			nla_data(info->attrs[WGDEVICE_A_HEADER_PROTECTION_KEY]));
-	}
-
-	if (info->attrs[WGDEVICE_A_CONTENT_PADDING_ADDITION])
-		wg->content_padding_addition = nla_get_u32(info->attrs[WGDEVICE_A_CONTENT_PADDING_ADDITION]);
-
-	if (info->attrs[WGDEVICE_A_REKEY_AFTER_TIME])
-		wg->rekey_after_time = nla_get_u32(info->attrs[WGDEVICE_A_REKEY_AFTER_TIME]);
-
-	if (info->attrs[WGDEVICE_A_REKEY_TIMEOUT])
-		wg->rekey_timeout = nla_get_u32(info->attrs[WGDEVICE_A_REKEY_TIMEOUT]);
-
-	if (info->attrs[WGDEVICE_A_REJECT_AFTER_TIME])
-		wg->reject_after_time = nla_get_u32(info->attrs[WGDEVICE_A_REJECT_AFTER_TIME]);
-
-	if (info->attrs[WGDEVICE_A_KEEPALIVE_TIMEOUT])
-		wg->keepalive_timeout = nla_get_u32(info->attrs[WGDEVICE_A_KEEPALIVE_TIMEOUT]);
-
-	if (info->attrs[WGDEVICE_A_MAX_HANDSHAKE_ATTEMPTS])
-		wg->max_handshake_attempts = nla_get_u32(info->attrs[WGDEVICE_A_MAX_HANDSHAKE_ATTEMPTS]);
-
-	if (info->attrs[WGDEVICE_A_RANDOM_TRAILERS])
-		wg->random_trailers = nla_get_u8(info->attrs[WGDEVICE_A_RANDOM_TRAILERS]);
-
-	if (info->attrs[WGDEVICE_A_DISABLE_COOKIES])
-		wg->disable_cookies = nla_get_u8(info->attrs[WGDEVICE_A_DISABLE_COOKIES]);
+	/* Phase 2: publish the prepared obfuscation settings. */
+	device_config_commit(wg, info->attrs, cfg);
 
 	if (flags & WGDEVICE_F_REPLACE_PEERS)
 		wg_peer_remove_all(wg);
@@ -1104,6 +1097,7 @@ skip_set_private_key:
 out:
 	mutex_unlock(&wg->device_update_lock);
 	rtnl_unlock();
+	device_config_free(cfg);
 	dev_put(wg->dev);
 out_nodev:
 	if (info->attrs[WGDEVICE_A_PRIVATE_KEY])

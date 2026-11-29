@@ -44,46 +44,46 @@ static inline size_t awg_determine_type_and_padding(struct sk_buff *skb,
 	unsigned int expected_len;
 	u8 buf[4];
 	u16 padding;
-	bool random_trailers = wg->random_trailers;
+	bool random_trailers = READ_ONCE(wg->random_trailers);
 
-	padding = wg->init_padding;
+	padding = READ_ONCE(wg->init_padding);
 	expected_len = padding + sizeof(struct message_handshake_initiation);
 	if ((random_trailers ? skb->len >= expected_len : skb->len == expected_len) &&
 		(ptr = skb_header_pointer(skb, padding, sizeof(buf), buf)) != NULL &&
-		u32_range_contains(wg->init_header,
+		u32_range_contains(READ_ONCE(wg->init_header),
 			le32_to_cpu(awg_decoded_type(ptr, hash)))) {
 		*res_padding = padding;
 		*res_type = MESSAGE_HANDSHAKE_INITIATION;
 		return sizeof(struct message_handshake_initiation);
 	}
 
-	padding = wg->resp_padding;
+	padding = READ_ONCE(wg->resp_padding);
 	expected_len = padding + sizeof(struct message_handshake_response);
 	if ((random_trailers ? skb->len >= expected_len : skb->len == expected_len) &&
 		(ptr = skb_header_pointer(skb, padding, sizeof(buf), buf)) != NULL &&
-		u32_range_contains(wg->resp_header,
+		u32_range_contains(READ_ONCE(wg->resp_header),
 			le32_to_cpu(awg_decoded_type(ptr, hash)))) {
 		*res_padding = padding;
 		*res_type = MESSAGE_HANDSHAKE_RESPONSE;
 		return sizeof(struct message_handshake_response);
 	}
 
-	padding = wg->cookie_padding;
+	padding = READ_ONCE(wg->cookie_padding);
 	expected_len = padding + sizeof(struct message_handshake_cookie);
 	if ((random_trailers ? skb->len >= expected_len : skb->len == expected_len) &&
 		(ptr = skb_header_pointer(skb, padding, sizeof(buf), buf)) != NULL &&
-		u32_range_contains(wg->cookie_header, 
+		u32_range_contains(READ_ONCE(wg->cookie_header),
 			le32_to_cpu(awg_decoded_type(ptr, hash)))) {
 		*res_padding = padding;
 		*res_type = MESSAGE_HANDSHAKE_COOKIE;
 		return sizeof(struct message_handshake_cookie);
 	}
 
-	padding = wg->transport_padding;
+	padding = READ_ONCE(wg->transport_padding);
 	expected_len = padding + MESSAGE_MINIMUM_LENGTH;
 	if (skb->len >= expected_len &&
 		(ptr = skb_header_pointer(skb, padding, sizeof(buf), buf)) != NULL &&
-		u32_range_contains(wg->transport_header,
+		u32_range_contains(READ_ONCE(wg->transport_header),
 			le32_to_cpu(awg_decoded_type(ptr, hash)))) {
 		*res_padding = padding;
 		*res_type = MESSAGE_DATA;
@@ -191,7 +191,7 @@ static void wg_receive_handshake_packet(struct wg_device *wg,
 		return;
 	}
 
-	under_load = !wg->disable_cookies && atomic_read(&wg->handshake_queue_len) >=
+	under_load = !READ_ONCE(wg->disable_cookies) && atomic_read(&wg->handshake_queue_len) >=
 			MAX_QUEUED_INCOMING_HANDSHAKES / 8;
 	if (under_load) {
 		last_under_load = ktime_get_coarse_boottime_ns();
@@ -302,9 +302,9 @@ void wg_packet_handshake_receive_worker(struct work_struct *work)
 static int key_fresh_timeout(struct wg_peer *peer)
 {
 	return
-		(!u16_range_is_zero(peer->device->reject_after_time) ? u16_range_pick_one(peer->device->reject_after_time) : REJECT_AFTER_TIME) -
-		(!u16_range_is_zero(peer->device->keepalive_timeout) ? u16_range_lo(peer->device->keepalive_timeout) : KEEPALIVE_TIMEOUT) -
-		(!u16_range_is_zero(peer->device->rekey_timeout) ? u16_range_lo(peer->device->rekey_timeout) : REKEY_TIMEOUT);
+		u16_range_pick_or(&peer->device->reject_after_time, REJECT_AFTER_TIME) -
+		u16_range_lo_or(&peer->device->keepalive_timeout, KEEPALIVE_TIMEOUT) -
+		u16_range_lo_or(&peer->device->rekey_timeout, REKEY_TIMEOUT);
 }
 
 static void keep_key_fresh(struct wg_peer *peer)

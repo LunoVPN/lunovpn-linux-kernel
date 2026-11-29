@@ -25,18 +25,47 @@
 #include <net/udp.h>
 #include <net/sock.h>
 
+/*
+ * Emits the configured Jc junk packets ahead of a handshake initiation.
+ * Returns false only if an skb could not be allocated, in which case the
+ * caller defers the whole attempt rather than sending a handshake that is
+ * missing part of its configured prelude.
+ */
+static bool wg_packet_send_junk(struct wg_peer *peer)
+{
+	struct wg_device *wg = peer->device;
+	u16_range_t sizes = READ_ONCE(wg->junk_packet_size);
+	u16 count = READ_ONCE(wg->jc);
+	u16 hi = u16_range_hi(sizes);
+	u8 ds;
+
+	if (!count || !hi)
+		return true;
+
+	/* Never put an empty datagram on the wire: Jmin = 0 behaves as 1.
+	 * Netlink guarantees lo <= hi, so the clamped range stays valid.
+	 */
+	u16_range_init(&sizes, max_t(u16, u16_range_lo(sizes), 1), hi);
+
+	net_dbg_ratelimited("%s: Sending dummy junk packets to %llu (%pISpfsc)\n",
+			    wg->dev->name, peer->internal_id,
+			    &peer->endpoint.addr);
+
+	while (count--) {
+		get_random_bytes(&ds, 1);
+		if (wg_socket_send_junk_to_peer(peer, u16_range_pick_one(sizes), ds) == -ENOMEM)
+			return false;
+	}
+	return true;
+}
+
 static void wg_packet_send_handshake_initiation(struct wg_peer *peer)
 {
 	struct message_handshake_initiation packet;
 	struct wg_device *wg = peer->device;
-	void *buffer;
-	u8 ds;
-	u16 junk_packet_count, junk_packet_size;
-	u16_range_t junk_packet_sizes = READ_ONCE(wg->junk_packet_size);
+	struct jp_spec *spec;
 	int i;
-	struct jp_spec* spec;
-	u16 min_timeout = !u16_range_is_zero(peer->device->rekey_timeout) ?
-		u16_range_lo(peer->device->rekey_timeout) : REKEY_TIMEOUT;
+	u16 min_timeout = u16_range_lo_or(&wg->rekey_timeout, REKEY_TIMEOUT);
 
 	if (!wg_birthdate_has_expired(atomic64_read(&peer->last_sent_handshake),
 				      min_timeout))
@@ -48,8 +77,7 @@ static void wg_packet_send_handshake_initiation(struct wg_peer *peer)
 			    &peer->endpoint.addr);
 
 	atomic_set(&peer->jp_packet_counter, get_random_u32());
-	for (i = 0; i < ARRAY_SIZE(wg->ispecs); ++i)
-	{
+	for (i = 0; i < ARRAY_SIZE(wg->ispecs); ++i) {
 		spec = &wg->ispecs[i];
 		mutex_lock(&spec->lock);
 		if (spec->pkt_size > 0) {
@@ -59,39 +87,21 @@ static void wg_packet_send_handshake_initiation(struct wg_peer *peer)
 		}
 		mutex_unlock(&spec->lock);
 	}
-	
-	junk_packet_count = READ_ONCE(wg->jc);
-	if (junk_packet_count && u16_range_hi(junk_packet_sizes)) {
-		net_dbg_ratelimited("%s: Sending dummy junk packets to %llu (%pISpfsc)\n",
-			    peer->device->dev->name, peer->internal_id,
-			    &peer->endpoint.addr);
 
-		buffer = kzalloc(u16_range_hi(junk_packet_sizes), GFP_KERNEL);
-		if (!buffer) {
-			wg_timers_handshake_initiated(peer);
-			return;
-		}
-
-		while (junk_packet_count-- > 0) {
-			junk_packet_size = u16_range_pick_one(junk_packet_sizes);
-
-			get_random_bytes(buffer, junk_packet_size);
-			get_random_bytes(&ds, 1);
-			wg_socket_send_buffer_to_peer(peer, buffer, junk_packet_size, ds, 0, false);
-		}
-
-		kfree(buffer);
+	if (!wg_packet_send_junk(peer)) {
+		wg_timers_handshake_initiated(peer);
+		return;
 	}
 
 	if (wg_noise_handshake_create_initiation(&packet, &peer->handshake,
-			u32_range_pick_one(wg->init_header))) {
+			u32_range_pick_one(READ_ONCE(wg->init_header)))) {
 		wg_cookie_add_mac_to_packet(&packet, sizeof(packet), peer);
 		wg_timers_any_authenticated_packet_traversal(peer);
 		wg_timers_any_authenticated_packet_sent(peer);
 		atomic64_set(&peer->last_sent_handshake,
 			     ktime_get_coarse_boottime_ns());
 		wg_socket_send_buffer_to_peer(peer, &packet, sizeof(packet),
-					      HANDSHAKE_DSCP, wg->init_padding, true);
+					      HANDSHAKE_DSCP, READ_ONCE(wg->init_padding), true);
 		wg_timers_handshake_initiated(peer);
 	}
 }
@@ -108,12 +118,12 @@ void wg_packet_handshake_send_worker(struct work_struct *work)
 void wg_packet_send_queued_handshake_initiation(struct wg_peer *peer,
 						bool is_retry)
 {
-	u16 min_timeout = !u16_range_is_zero(peer->device->rekey_timeout) ?
-		u16_range_lo(peer->device->rekey_timeout) : REKEY_TIMEOUT;
+	u16 min_timeout = u16_range_lo_or(&peer->device->rekey_timeout, REKEY_TIMEOUT);
 
 	if (!is_retry) {
 		peer->timer_handshake_attempts = 0;
-		peer->max_handshake_attempts = !u16_range_is_zero(peer->device->max_handshake_attempts) ? u16_range_pick_one(peer->device->max_handshake_attempts) : MAX_TIMER_HANDSHAKES;
+		peer->max_handshake_attempts = u16_range_pick_or(
+			&peer->device->max_handshake_attempts, MAX_TIMER_HANDSHAKES);
 	}
 
 	rcu_read_lock_bh();
@@ -151,7 +161,7 @@ void wg_packet_send_handshake_response(struct wg_peer *peer)
 			    &peer->endpoint.addr);
 
 	if (wg_noise_handshake_create_response(&packet, &peer->handshake,
-			u32_range_pick_one(wg->resp_header))) {
+			u32_range_pick_one(READ_ONCE(wg->resp_header)))) {
 		wg_cookie_add_mac_to_packet(&packet, sizeof(packet), peer);
 		if (wg_noise_handshake_begin_session(&peer->handshake,
 						     &peer->keypairs)) {
@@ -163,7 +173,7 @@ void wg_packet_send_handshake_response(struct wg_peer *peer)
 			wg_socket_send_buffer_to_peer(peer, &packet,
 						      sizeof(packet),
 						      HANDSHAKE_DSCP,
-							  wg->resp_padding, true);
+						      READ_ONCE(wg->resp_padding), true);
 		}
 	}
 }
@@ -178,15 +188,15 @@ void wg_packet_send_handshake_cookie(struct wg_device *wg,
 				wg->dev->name, initiating_skb);
 	wg_cookie_message_create(&packet, initiating_skb, sender_index,
 				 &wg->cookie_checker,
-				 u32_range_pick_one(wg->cookie_header));
+				 u32_range_pick_one(READ_ONCE(wg->cookie_header)));
 	wg_socket_send_buffer_as_reply_to_skb(wg, initiating_skb, &packet,
 					      sizeof(packet),
-						  wg->cookie_padding);
+					      READ_ONCE(wg->cookie_padding));
 }
 
 static int key_fresh_timeout(struct wg_peer *peer)
 {
-	return !u16_range_is_zero(peer->device->rekey_after_time) ? u16_range_pick_one(peer->device->rekey_after_time) : REKEY_AFTER_TIME;
+	return u16_range_pick_or(&peer->device->rekey_after_time, REKEY_AFTER_TIME);
 }
 
 static void keep_key_fresh(struct wg_peer *peer)
@@ -242,8 +252,8 @@ static bool encrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair
 	int padding;
 	u16_range_t content_padding_addition;
 
-	padding = peer->device->transport_padding;
-	content_padding_addition = peer->device->content_padding_addition;
+	padding = READ_ONCE(peer->device->transport_padding);
+	content_padding_addition = READ_ONCE(peer->device->content_padding_addition);
 
 	udp_window = padding + MESSAGE_MINIMUM_LENGTH + skb->len;
 	if (READ_ONCE(peer->udp_window) < udp_window)
@@ -258,7 +268,7 @@ static bool encrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair
 	packet_len = skb->len + MESSAGE_MINIMUM_LENGTH + padding;
 	if (!u16_range_is_zero(content_padding_addition)) {
 		padding_len = wg_peer_skb_randomize_padding_addition(peer, peer->device, packet_len);
-	} else if (peer->device->random_trailers) {
+	} else if (READ_ONCE(peer->device->random_trailers)) {
 		padding_len = wg_peer_skb_random_trailer(peer, peer->device, packet_len);
 	} else {
 		padding_len = calculate_skb_padding(skb);
@@ -294,7 +304,7 @@ static bool encrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair
 	skb_set_inner_network_header(skb, 0);
 	header = (struct message_data *)skb_push(skb, sizeof(*header));
 	header->header.type = cpu_to_le32(
-		u32_range_pick_one(peer->device->transport_header));
+		u32_range_pick_one(READ_ONCE(peer->device->transport_header)));
 	header->key_idx = keypair->remote_index;
 	header->counter = cpu_to_le64(PACKET_CB(skb)->nonce);
 	pskb_put(skb, trailer, trailer_len);

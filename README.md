@@ -93,6 +93,22 @@ The interface link type and netlink family are still named `lunoguard`, so the e
 
 `* Assuming a basic internet connection with an MTU value of 1280.`
 
+### What the module enforces
+
+A configuration request is validated as a whole before anything is applied: if any value is
+rejected, the interface keeps its previous settings unchanged (no half-applied state). Peer
+lists are the exception and are still processed one peer at a time, as in WireGuard. The
+hard limits below are looser than the recommendations above:
+
+- Jmin ≤ Jmax. A Jmin of 0 is accepted but treated as 1, so empty datagrams are never sent.
+- S1–S4 — padding plus its message must fit in one IPv4 UDP datagram (65507 bytes):
+  S1 ≤ 65359, S2 ≤ 65415, S3 ≤ 65443, S4 ≤ 65475.
+- H1–H4 — `lo ≤ hi`, and a changed range must not overlap any of the others.
+- I1–I5 — at most 65507 bytes in total; negative or unknown tags are rejected.
+- Header protection key — when set, S1–S4 must each be at least 12. Sending an
+  all-zero key turns header protection off and wipes the key, just like an all-zero
+  private key removes the private key.
+
 ## Troubleshooting
 
 > [!TIP]

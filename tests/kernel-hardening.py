@@ -234,7 +234,8 @@ class Hardening(unittest.TestCase):
         self.assertTrue(fault.exists(), 'Enable FAILSLAB in the lab kernel')
         symbols = [line.split() for line in pathlib.Path('/proc/kallsyms').read_text().splitlines()]
         index = next(i for i, row in enumerate(symbols)
-                     if row[2:] == ['wg_packet_send_handshake_initiation', '[amneziawg]'])
+                     if row[2] == 'wg_packet_send_handshake_initiation'
+                     and row[3:] in (['[lunoguard]'], ['[amneziawg]']))
         start = int(symbols[index][0], 16)
         end = next(int(row[0], 16) for row in symbols[index + 1:] if int(row[0], 16) > start)
         self.assertGreater(start, 0)
@@ -268,6 +269,51 @@ class Hardening(unittest.TestCase):
         self.assertIn('wg_packet_send_handshake_initiation', new)
         self.assertNotIn('Oops:', new)
         self.assertNotIn('KASAN:', new)
+
+    def test_07_rejected_update_changes_nothing(self):
+        self.device.set(nla(9, u16(3)), nla(12, u16(20)), nla(21, b'<b 0x4142>\0'))
+        # Valid Jc/S1/I1 followed by an H1 that overlaps the default H2 (2).
+        self.rejected(nla(9, u16(7)), nla(12, u16(30)), nla(21, b'<b 0x4344>\0'),
+                      nla(14, struct.pack('Q', 2 | (2 << 32))))
+        # A bad I2 after otherwise valid settings must not leak them either.
+        self.rejected(nla(9, u16(7)), nla(22, b'<r -1>\0'))
+        current = self.device.get()
+        self.assertEqual(current[9], u16(3))
+        self.assertEqual(current[12], u16(20))
+        self.assertEqual(current[21], b'<b 0x4142>\0')
+
+    def test_08_padding_must_fit_in_one_datagram(self):
+        limit = 65535 - 20 - 8
+        for kind, message in ((12, 148), (13, 92), (19, 64), (20, 32)):
+            with self.subTest(kind=kind):
+                self.rejected(nla(kind, u16(limit - message + 1)))
+                self.device.set(nla(kind, u16(limit - message)))
+                self.device.set(nla(kind, u16(0)))
+
+    def test_09_header_protection_can_be_removed(self):
+        self.device.set(*(nla(k, u16(12)) for k in (12, 13, 19, 20)), nla(26, os.urandom(32)))
+        self.assertIn(26, self.device.get())
+        self.rejected(nla(12, u16(0)))
+        self.device.set(nla(26, bytes(32)))
+        self.assertNotIn(26, self.device.get())
+        self.device.set(nla(12, u16(0)))
+
+    def test_10_zero_jmin_never_sends_empty_datagrams(self):
+        self.device.set(nla(3, os.urandom(32)), nla(9, u16(8)),
+                        nla(10, u16(0)), nla(11, u16(1)))
+        command('ip', 'link', 'set', 'hard0', 'up')
+        capture = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        capture.bind(('127.0.0.1', 0))
+        capture.settimeout(8)
+        try:
+            endpoint = struct.pack('H', socket.AF_INET) + struct.pack('!H', capture.getsockname()[1]) + socket.inet_aton('127.0.0.1') + bytes(8)
+            self.device.set(nla(8 | 0x8000, nla(1 | 0x8000,
+                nla(1, bytes(range(32))) + nla(4, endpoint) + nla(5, interval(1, 1)))))
+            for _ in range(8):
+                self.assertEqual(len(capture.recv(2048)), 1)
+            self.assertEqual(len(capture.recv(2048)), 148)
+        finally:
+            capture.close()
 
 
 if __name__ == '__main__':

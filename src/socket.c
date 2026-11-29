@@ -222,6 +222,28 @@ int wg_socket_send_buffer_to_peer(struct wg_peer *peer, void *buffer,
 	return wg_socket_send_skb_to_peer(peer, skb, ds);
 }
 
+/*
+ * Sends @len random bytes straight from a freshly allocated skb, so no
+ * intermediate Jmax-sized buffer is needed. Returns -ENOMEM only when the skb
+ * itself could not be allocated (nothing was sent); transmit errors are
+ * reported like any other send and are not fatal for the caller.
+ */
+int wg_socket_send_junk_to_peer(struct wg_peer *peer, size_t len, u8 ds)
+{
+	struct sk_buff *skb;
+
+	skb = alloc_skb(len + SKB_HEADER_LEN, GFP_ATOMIC);
+	if (unlikely(!skb))
+		return -ENOMEM;
+
+	skb_reserve(skb, SKB_HEADER_LEN);
+	skb_set_inner_network_header(skb, 0);
+	get_random_bytes(skb_put(skb, len), len);
+
+	wg_socket_send_skb_to_peer(peer, skb, ds);
+	return 0;
+}
+
 int wg_socket_send_buffer_as_reply_to_skb(struct wg_device *wg,
 					  struct sk_buff *in_skb, void *buffer,
 					  size_t len, size_t padding)

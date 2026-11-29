@@ -38,7 +38,7 @@ sh tests/build-hardening-kernel.sh "$KERNEL_TREE"
 make -C "$KERNEL_TREE" M="$PWD/src" -j8 modules
 python3 tests/hardening-vm.py \
   --kernel-tree "$KERNEL_TREE" \
-  --module "$PWD/src/amneziawg.ko" \
+  --module "$PWD/src/lunoguard.ko" \
   --output /tmp/awg-hardening-fixed
 ```
 
@@ -47,7 +47,7 @@ standard library, `ip`, BusyBox and their runtime libraries. The resulting
 initramfs is a test artifact, not a distributable operating system image.
 
 The kernel enables KASAN, lockdep, DEBUG_ATOMIC_SLEEP, FAILSLAB and stack-filtered
-fault injection. Six native tests cover:
+fault injection. Ten native tests cover:
 
 1. Rejection of negative and oversized CPS via direct netlink.
 2. Reversed ranges, invalid partial Jmin/Jmax updates, valid zero/ranged timers,
@@ -60,9 +60,17 @@ fault injection. Six native tests cover:
 6. A targeted failure of the junk-buffer allocation in the AmneziaWG handshake
    worker. The module must automatically retry with the full configured junk
    sequence and then send the handshake, without a NULL dereference.
+7. A rejected `WG_CMD_SET_DEVICE` (bad H1 overlap or bad I2) leaving Jc, S1 and
+   I1 exactly as they were: device updates are validated before anything is
+   applied.
+8. S1-S4 upper bounds: padding plus its message must fit in one IPv4 UDP
+   datagram (65507 bytes).
+9. Removing header protection with an all-zero key, after which S1-S4 below 12
+   are accepted again.
+10. Jmin = 0 never puts an empty datagram on the wire.
 
-The stack filter selects the `[amneziawg]` symbol, not a same-named function in
-the built-in WireGuard driver. It proves the injection was consumed and that
+The stack filter selects the `[lunoguard]` (or legacy `[amneziawg]`) symbol,
+not a same-named function in the built-in WireGuard driver. It proves the injection was consumed and that
 the fault trace contains the intended handshake path.
 
 For a single native case, pass e.g.
