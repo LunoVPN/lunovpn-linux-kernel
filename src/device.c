@@ -257,9 +257,6 @@ static void wg_destruct(struct net_device *dev)
 	struct wg_device *wg = netdev_priv(dev);
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(wg->ispecs); ++i)
-		jp_spec_free(&wg->ispecs[i]);
-
 	rtnl_lock();
 	list_del(&wg->device_list);
 	rtnl_unlock();
@@ -276,6 +273,9 @@ static void wg_destruct(struct net_device *dev)
 	wg_packet_queue_free(&wg->decrypt_queue, false);
 	wg_packet_queue_free(&wg->encrypt_queue, false);
 	rcu_barrier(); /* Wait for all the peers to be actually freed. */
+	/* Only now are the handshake workers that read ispecs[] gone. */
+	for (i = 0; i < ARRAY_SIZE(wg->ispecs); ++i)
+		jp_spec_free(&wg->ispecs[i]);
 	wg_ratelimiter_uninit();
 	memzero_explicit(&wg->static_identity, sizeof(wg->static_identity));
 #ifdef COMPAT_CANNOT_USE_PCPU_STAT_TYPE
