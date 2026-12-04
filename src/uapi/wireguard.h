@@ -139,7 +139,8 @@
  *
  * This command is sent on the multicast group WG_MULTICAST_GROUP_AUTH
  * when the initiation message received from a peer with an unknown public
- * key.
+ * key. Subscribing to the group requires CAP_NET_ADMIN on kernels that
+ * support GENL_MCAST_CAP_NET_ADMIN.
  * The kernel will send a single message containing the
  * following tree of nested items:
  *
@@ -147,7 +148,9 @@
  *    WGDEVICE_A_IFNAME: NLA_NUL_STRING, maxlen IFNAMSIZ - 1
  *    WGDEVICE_A_PEER: NLA_NESTED
  *        WGPEER_A_PUBLIC_KEY: NLA_EXACT_LEN, len WG_KEY_LEN
- *        WGPEER_A_ENDPOINT: NLA_MIN_LEN(struct sockaddr), struct sockaddr_in or struct sockaddr_in6
+ *        WGPEER_A_ENDPOINT: NLA_MIN_LEN(struct sockaddr), struct sockaddr_in or struct sockaddr_in6;
+ *                           omitted when hide_peer_info is set or the module
+ *                           is built with OMIT_ENDPOINTS
  *        WGPEER_A_ADVANCED_SECURITY: flag indicating that advanced security
  *                                    techniques provided by LunoGuard should
  *                                    be used.

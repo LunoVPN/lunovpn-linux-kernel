@@ -1135,7 +1135,10 @@ struct genl_ops genl_ops[] = {
 
 static const struct genl_multicast_group wg_genl_mcgrps[] = {
 	{
-		.name = WG_MULTICAST_GROUP_AUTH
+		.name = WG_MULTICAST_GROUP_AUTH,
+#ifdef GENL_MCAST_CAP_NET_ADMIN
+		.flags = GENL_MCAST_CAP_NET_ADMIN,
+#endif
 	}
 };
 
@@ -1208,10 +1211,15 @@ int wg_genl_mcast_peer_unknown(struct wg_device *wg, const u8 pubkey[NOISE_PUBLI
 	if (ret)
 		goto err;
 
-	if (endpoint->addr.sa_family == AF_INET)
-		ret = nla_put(skb, WGPEER_A_ENDPOINT, sizeof(endpoint->addr4), &endpoint->addr4);
-	else if (endpoint->addr.sa_family == AF_INET6)
-		ret = nla_put(skb, WGPEER_A_ENDPOINT, sizeof(endpoint->addr6), &endpoint->addr6);
+#ifndef OMIT_ENDPOINTS
+	/* LunoGuard: honour hide_peer_info here as well as in get_peer(). */
+	if (!READ_ONCE(hide_peer_info)) {
+		if (endpoint->addr.sa_family == AF_INET)
+			ret = nla_put(skb, WGPEER_A_ENDPOINT, sizeof(endpoint->addr4), &endpoint->addr4);
+		else if (endpoint->addr.sa_family == AF_INET6)
+			ret = nla_put(skb, WGPEER_A_ENDPOINT, sizeof(endpoint->addr6), &endpoint->addr6);
+	}
+#endif
 
 	if (ret)
 		goto err;
