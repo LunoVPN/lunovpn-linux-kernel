@@ -163,6 +163,12 @@ static int prepare_skb_header(struct sk_buff *skb, struct wg_device *wg)
 	__skb_push(skb, data_offset);
 	if (unlikely(!pskb_may_pull(skb, data_offset + padding + header_len)))
 		return -EINVAL;
+	/* The header is decrypted in place below; make sure we do not write
+	 * into data shared with a clone (e.g. an AF_PACKET tap).
+	 */
+	if (protected &&
+	    unlikely(skb_ensure_writable(skb, data_offset + padding + header_len)))
+		return -EINVAL;
 	__skb_pull(skb, data_offset + padding);
 
 	if (protected)
