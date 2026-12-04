@@ -588,7 +588,6 @@ wg_noise_handshake_consume_initiation(struct message_handshake_initiation *src,
 {
 	struct wg_peer *peer = NULL, *ret_peer = NULL;
 	struct noise_handshake *handshake;
-	struct endpoint *endpoint = kzalloc(sizeof(*endpoint), GFP_KERNEL);
 	bool replay_attack, flood_attack;
 	u8 key[NOISE_SYMMETRIC_KEY_LEN];
 	u8 chaining_key[NOISE_HASH_LEN];
@@ -619,11 +618,13 @@ wg_noise_handshake_consume_initiation(struct message_handshake_initiation *src,
 	/* Lookup which peer we're actually talking to */
 	peer = wg_pubkey_hashtable_lookup(wg->peer_hashtable, s);
 	if (!peer) {
-		if (unlikely(wg_socket_endpoint_from_skb(endpoint, skb)))
+		struct endpoint endpoint;
+
+		if (unlikely(wg_socket_endpoint_from_skb(&endpoint, skb)))
 			goto out;
 
 		net_dbg_skb_ratelimited("%s: unknown peer from %pISpfsc\n", wg->dev->name, skb);
-		wg_genl_mcast_peer_unknown(wg, s, endpoint);
+		wg_genl_mcast_peer_unknown(wg, s, &endpoint);
 		goto out;
 	}
 	handshake = &peer->handshake;
@@ -668,8 +669,6 @@ out:
 	memzero_explicit(hash, NOISE_HASH_LEN);
 	memzero_explicit(chaining_key, NOISE_HASH_LEN);
 	up_read(&wg->static_identity.lock);
-
-	kfree(endpoint);
 
 	if (!ret_peer)
 		wg_peer_put(peer);
