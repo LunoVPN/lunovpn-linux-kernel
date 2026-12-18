@@ -76,8 +76,8 @@ For a build where endpoints can never be exposed, compile with `make OMIT_ENDPOI
 
 > Note: with hiding on, `lg-quick save` cannot write peer `Endpoint=` lines back to the config.
 
-The interface link type and netlink family are still named `lunoguard`, so the existing
-`lg` / `lgg-quick` tools (amneziawg-tools) work unchanged with `lunoguard.ko`.
+The interface link type and netlink family are named `amneziawg`, so the existing
+`awg` / `awg-quick` tools (amneziawg-tools) work unchanged with `lunoguard.ko`.
 
 ## Configuration
 
