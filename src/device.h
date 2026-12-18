@@ -71,7 +71,7 @@ struct wg_device {
 int wg_device_init(void);
 void wg_device_uninit(void);
 
-/* Kept as "amneziawg" so existing awg / awg-quick tools keep working. */
-#define WG_LINK_KIND "amneziawg"
+/* Must match the link kind used by lwg-quick (ip link add ... type lunoguard). */
+#define WG_LINK_KIND "lunoguard"
 
 #endif /* _WG_DEVICE_H */
